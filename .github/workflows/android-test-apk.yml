@@ -1,0 +1,78 @@
+name: Android test APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test -- --ci
+      - name: Generate native Android project
+        run: npx expo prebuild --platform android --no-install
+      - name: Build standalone test-signed APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+      - name: Verify and prepare APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/piggy-moneytracker.apk
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          "$apksigner" verify --verbose dist/piggy-moneytracker.apk
+          unzip -Z1 dist/piggy-moneytracker.apk > apk-contents.txt
+          grep -q '^assets/index.android.bundle$' apk-contents.txt
+          ls -lh dist/piggy-moneytracker.apk
+      - name: Read app version
+        id: metadata
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: piggy-android-test-apk
+          path: dist/piggy-moneytracker.apk
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: piggy-android-test-apk
+          path: dist
+      - name: Publish Android test prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$APP_VERSION-test.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          cat > release-notes.md <<'EOF'
+          Download **piggy-moneytracker.apk** and open it on your Android phone to test Piggy. No Expo Go or development server is required.
+
+          This is a standalone test build signed with the Expo template's test key, not a production or Play Store release. If Android cannot update an older installation, back up your Piggy data before uninstalling it.
+          EOF
+          gh release create "$tag" dist/piggy-moneytracker.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Piggy v$APP_VERSION - Android test build" --notes-file release-notes.md --prerelease
